@@ -64,6 +64,8 @@ num-bigint = { version = "0.5", optional = true }
 uuid = { version = "1.29.0", features = ["v4"], optional = true }
 rubato = { version = "5", optional = true }
 symphonia = { version = "0.6", optional = true, features = ["aac"] }
+# The sender's clock (PTP, as nqptp follows it), for playing out in step with other speakers
+airplay-ptp = { path = "../airplay-ptp", optional = true }
 
 # Error handling
 thiserror = "2.0.21"
@@ -80,10 +82,10 @@ libc = { version = "0.2", optional = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", optional = true, features = ["Win32_Networking_WinSock"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 astro-dnssd = "0.3.8"
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+[target.'cfg(not(any(target_os = "macos", target_os = "ios")))'.dependencies]
 mdns-sd = "0.21.6"
 gethostname = "1"
 
@@ -98,7 +100,7 @@ pipewire-auth-setup-compat = []
 diagnostic-headers = []
 dangerous-raw-headers = ["diagnostic-headers"]
 resample = ["dep:rubato"]
-ap2 = ["resample", "dep:chacha20poly1305", "dep:hkdf", "dep:num-bigint", "dep:uuid", "dep:symphonia", "dep:libc", "dep:windows-sys"]
+ap2 = ["resample", "dep:airplay-ptp", "dep:chacha20poly1305", "dep:hkdf", "dep:num-bigint", "dep:uuid", "dep:symphonia", "dep:libc", "dep:windows-sys"]
 video = ["ap2", "fairplay"]
 hls = ["video"]
 

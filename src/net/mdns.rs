@@ -221,7 +221,7 @@ fn txt_map(txt: &[(String, String)]) -> std::collections::HashMap<String, String
 ///
 /// On macOS, uses native Bonjour via `astro-dnssd`.
 /// On Linux and other platforms, uses pure Rust `mdns-sd`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) struct MdnsService {
     /// One registration per interface index. A scope needs one per interface, no scope one for
     /// all interfaces (index 0).
@@ -232,7 +232,7 @@ pub(crate) struct MdnsService {
     applied: MdnsScopeApplied,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 impl MdnsService {
     /// Create a new mDNS service manager.
     ///
@@ -327,7 +327,7 @@ impl MdnsService {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 impl Drop for MdnsService {
     fn drop(&mut self) {
         self.unregister_raop();
@@ -337,7 +337,7 @@ impl Drop for MdnsService {
 
 // --- Linux/other: pure Rust mdns-sd ---
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 /// mDNS service registration for AirPlay (Linux: pure Rust mdns-sd).
 pub(crate) struct MdnsService {
     daemon: mdns_sd::ServiceDaemon,
@@ -346,7 +346,7 @@ pub(crate) struct MdnsService {
     applied: MdnsScopeApplied,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl MdnsService {
     /// Create a new mDNS service manager.
     ///
@@ -445,7 +445,7 @@ impl MdnsService {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl Drop for MdnsService {
     fn drop(&mut self) {
         self.unregister_raop();

@@ -35,7 +35,7 @@ fn repeat_path(state: u8) -> String {
 
 /// Browse `_dacp._tcp` via mDNS and return the port for the given DACP-ID.
 /// Returns None if not found within 2 seconds.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn discover_dacp_port(dacp_id: &str, _remote_ip: std::net::IpAddr) -> Option<u16> {
     let daemon = mdns_sd::ServiceDaemon::new().ok()?;
     let receiver = daemon.browse("_dacp._tcp.local.").ok()?;
@@ -62,7 +62,7 @@ fn discover_dacp_port(dacp_id: &str, _remote_ip: std::net::IpAddr) -> Option<u16
 /// Browse `_dacp._tcp` via Bonjour and return the port for the given DACP-ID.
 /// Always returns None on macOS — astro-dnssd doesn't expose a synchronous
 /// browse+resolve API. The caller falls back to port 3689.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn discover_dacp_port(dacp_id: &str, _remote_ip: std::net::IpAddr) -> Option<u16> {
     let _ = dacp_id;
     None

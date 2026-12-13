@@ -32,6 +32,12 @@ pub(crate) struct RaopShared {
     /// Only consulted by the AP2 mixdown path; dead in AP1-only builds.
     #[cfg_attr(not(feature = "ap2"), allow(dead_code))]
     pub(crate) output_max_channels: Option<u8>,
+    /// How long after the AudioSession gets PCM it is heard: playout is that much earlier.
+    #[cfg_attr(not(feature = "ap2"), allow(dead_code))]
+    pub(crate) output_latency_ns: u64,
+    /// The sender's last volume (AirPlay dB, as f32 bits), reported as initialVolume in /info so that a
+    /// sender connecting anew starts where the speaker was, not at full volume.
+    pub(crate) volume_db: Arc<std::sync::atomic::AtomicU32>,
     /// AP2 compressed-audio byte window advertised to the sender (how far ahead it may send).
     /// This does not size or bound the receiver's local PCM buffer.
     #[cfg_attr(not(feature = "ap2"), allow(dead_code))]

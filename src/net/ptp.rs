@@ -12,6 +12,84 @@ use std::sync::{Arc, RwLock};
 
 use crate::util::now_ns;
 
+// ---------------------------------------------------------------- the sender's clock, followed
+
+/// The local clock playout is timed by: monotonic, in ns since the first call.
+pub(crate) fn mono_ns() -> u64 {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
+
+/// The clock that the timing peer's Sync/Follow_Up messages are followed with (airplay-ptp,
+/// after nqptp), and the peer: none until SETPEERS names the sender, then the sender.
+struct Followed {
+    clock: airplay_ptp::TimingClock,
+    peer: Option<std::net::IpAddr>,
+}
+
+fn followed() -> &'static std::sync::Mutex<Followed> {
+    static FOLLOWED: std::sync::OnceLock<std::sync::Mutex<Followed>> = std::sync::OnceLock::new();
+    FOLLOWED.get_or_init(|| std::sync::Mutex::new(Followed { clock: airplay_ptp::TimingClock::default(), peer: None }))
+}
+
+/// Follows the clock that `peer` sends; None: none.
+pub(crate) fn follow(peer: Option<std::net::IpAddr>) {
+    let peer = peer.map(|ip| ip.to_canonical());
+    let mut followed = followed().lock().unwrap();
+    if followed.peer != peer {
+        tracing::info!(?peer, "PTP: following the sender's clock");
+        followed.peer = peer;
+        followed.clock.follow(peer.map(|ip| ip.to_string()).as_deref());
+    }
+}
+
+/// grandmaster time = local time (mono_ns) + this, wrapping; None while there is no recent clock.
+pub(crate) fn master_offset() -> Option<u64> {
+    let master = followed().lock().unwrap().clock.current()?;
+    (mono_ns().saturating_sub(master.local_time) < 5_000_000_000).then_some(master.offset)
+}
+
+/// For the log: the grandmaster followed, and how far `anchor_ns` (on its clock) lies ahead of now, in ms.
+pub(crate) fn diagnose_anchor(anchor_ns: u64) -> (u64, f64) {
+    match followed().lock().unwrap().clock.current() {
+        Some(master) => (master.grandmaster_id, anchor_ns.wrapping_sub(master.master_time(mono_ns())) as i64 as f64 / 1e6),
+        None => (0, f64::NAN),
+    }
+}
+
+static FIRST_RAW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// A PTP message that arrived at local time `at`.
+fn feed(from: std::net::SocketAddr, data: &[u8], at: u64) {
+    let source = from.ip().to_canonical();
+    let Ok(message) = airplay_ptp::parse(data) else { return };
+    let mut followed = followed().lock().unwrap();
+    if let airplay_ptp::message::Kind::Announce { grandmaster_id, .. } = message.kind {
+        tracing::debug!(%source, clock = format!("{:016x}", message.clock_id), grandmaster = format!("{grandmaster_id:016x}"), "PTP Announce");
+    }
+    let before = followed.clock.current().map(|m| m.grandmaster_id);
+    if followed.peer == Some(source)
+        && let Some(master) = followed.clock.receive(&source.to_string(), &message, at)
+    {
+        if before != Some(master.grandmaster_id) {
+            tracing::info!(%source, grandmaster = format!("{:016x}", master.grandmaster_id),
+                           sender_clock = format!("{:016x}", message.clock_id), "PTP: clock ready");
+        }
+        if let airplay_ptp::message::Kind::FollowUp { precise_origin_ns } = message.kind {
+            // For finding out how the first samples behave: raw minus smoothed, and against the first.
+            let raw = precise_origin_ns.wrapping_add(message.correction_ns as u64).wrapping_sub(at);
+            let first = *FIRST_RAW.get_or_init(|| raw);
+            static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 80 || n % 40 == 0 {
+                tracing::debug!(n, raw_minus_smoothed_ms = raw.wrapping_sub(master.offset) as i64 as f64 / 1e6,
+                               raw_since_first_ms = raw.wrapping_sub(first) as i64 as f64 / 1e6,
+                               correction_ns = message.correction_ns, "PTP sample");
+            }
+        }
+    }
+}
+
 /// PTP message types (IEEE 1588).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -196,7 +274,11 @@ pub(crate) async fn spawn_ptp_sink() {
                     let mut buf = [0u8; 1024];
                     loop {
                         match sock.recv_from(&mut buf).await {
-                            Ok((n, from)) => log_ptp_packet(port, from, &buf[..n], &seen),
+                            Ok((n, from)) => {
+                                let at = mono_ns();
+                                log_ptp_packet(port, from, &buf[..n], &seen);
+                                feed(from, &buf[..n], at);
+                            }
                             Err(e) => {
                                 tracing::warn!(port, "PTP sink recv error: {e}");
                                 break;

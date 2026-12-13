@@ -224,6 +224,9 @@ pub(crate) fn handle_info(
         "model".into(),
         plist::Value::String(config::GLOBAL_MODEL.into()),
     );
+    // Where the speaker's volume is, so that a sender connecting anew doesn't start at full volume.
+    let volume = f32::from_bits(conn.shared.volume_db.load(std::sync::atomic::Ordering::Relaxed));
+    dict.insert("initialVolume".into(), plist::Value::Real(f64::from(volume)));
     dict.insert(
         "protocolVersion".into(),
         plist::Value::String(config::AP2_PROTOVERS.into()),
@@ -784,6 +787,7 @@ fn setup_stream_buffered(
     let output_config = crate::raop::buffered_audio::OutputConfig {
         sample_rate: conn.shared.output_sample_rate,
         max_channels: conn.shared.output_max_channels,
+        latency_ns: conn.shared.output_latency_ns,
     };
 
     let proc = crate::raop::buffered_audio::BufferedAudioProcessor { listener };
@@ -954,8 +958,11 @@ pub(crate) fn handle_set_rate_anchor_time(
         .saturating_mul(1_000_000_000)
         .saturating_add(frac_ns);
 
+    let timeline = dict.get("networkTimeTimelineID").and_then(|v| v.as_unsigned_integer()).unwrap_or(0);
     if rate & 1 != 0 {
-        tracing::info!(rtp_time, anchor_time_ns, "AP2 play start");
+        let (grandmaster, ahead_ms) = crate::net::ptp::diagnose_anchor(anchor_time_ns);
+        tracing::info!(rtp_time, anchor_time_ns, timeline = format!("{timeline:016x}"), grandmaster = format!("{grandmaster:016x}"),
+                       anchor_ahead_of_now_ms = ahead_ms, "AP2 play start");
     } else {
         tracing::info!("AP2 play pause");
     }
@@ -972,9 +979,10 @@ pub(crate) fn handle_set_rate_anchor_time(
 }
 
 #[cfg(feature = "ap2")]
-/// AP2 SETPEERS: receive PTP peer addresses (informational).
+/// AP2 SETPEERS: the sender's timing peers. The sender's own clock is the one to follow, as
+/// nqptp does for shairport-sync: it relays the group's grandmaster time.
 pub(crate) fn handle_set_peers(
-    _conn: &mut RaopConnection,
+    conn: &mut RaopConnection,
     request: &HttpRequest,
     _response: &mut HttpResponse,
 ) -> Option<Vec<u8>> {
@@ -984,6 +992,7 @@ pub(crate) fn handle_set_peers(
     {
         let peers: Vec<&str> = arr.iter().filter_map(|v| v.as_string()).collect();
         tracing::debug!(?peers, "SETPEERS");
+        crate::net::ptp::follow(Some(conn.remote_socket.ip()));
     }
     None
 }

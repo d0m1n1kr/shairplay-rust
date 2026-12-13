@@ -79,6 +79,8 @@ pub struct RaopServerBuilder {
     mode: AirPlayMode,
     output_sample_rate: Option<u32>,
     output_max_channels: Option<u8>,
+    output_latency_ns: u64,
+    initial_volume_db: f32,
     audio_buffer_size: u32,
     ap1_codecs: Option<Vec<Ap1Codec>>,
     ap1_encryption: Option<Vec<Ap1Encryption>>,
@@ -116,6 +118,8 @@ impl RaopServerBuilder {
             mode: AirPlayMode::default(),
             output_sample_rate: None,
             output_max_channels: None,
+            output_latency_ns: 0,
+            initial_volume_db: -15.0,
             audio_buffer_size: 0x10_0000,
             ap1_codecs: None,
             ap1_encryption: None,
@@ -232,6 +236,23 @@ impl RaopServerBuilder {
     /// Set the maximum output channels. Sources with more channels are mixed down.
     /// Sources with fewer channels are passed through (no upmixing).
     /// Default: pass through native channel count.
+    /// How long after the [`AudioSession`](crate::raop::AudioSession) is handed PCM it is
+    /// heard (the output device's latency and any buffer in between). AirPlay 2 buffered audio
+    /// is handed over that much before it is due, so that it sounds in step with the sender's
+    /// other speakers.
+    pub fn output_latency(mut self, latency: std::time::Duration) -> Self {
+        self.output_latency_ns = latency.as_nanos() as u64;
+        self
+    }
+
+    /// The volume (AirPlay dB, -30 to 0) a sender is told the speaker is at when it first connects;
+    /// afterwards the last volume a sender set. The default is -15.
+    pub fn initial_volume(mut self, volume_db: f32) -> Self {
+        self.initial_volume_db = volume_db.clamp(-30.0, 0.0);
+        self
+    }
+
+    /// Sets the maximum number of output channels.
     pub fn output_max_channels(mut self, channels: u8) -> Self {
         self.output_max_channels = Some(channels);
         self
@@ -376,6 +397,8 @@ impl RaopServerBuilder {
             identity_seed,
             output_sample_rate: self.output_sample_rate,
             output_max_channels: self.output_max_channels,
+            output_latency_ns: self.output_latency_ns,
+            volume_db: Arc::new(std::sync::atomic::AtomicU32::new(self.initial_volume_db.to_bits())),
             audio_buffer_size: self.audio_buffer_size,
             #[cfg(feature = "ap2")]
             pin: self.pin,

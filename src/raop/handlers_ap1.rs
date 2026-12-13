@@ -459,6 +459,9 @@ pub(crate) fn handle_set_parameter(
             let text = std::str::from_utf8(data).ok()?;
             if let Some(rest) = text.strip_prefix("volume: ") {
                 if let Ok(vol) = rest.trim().parse::<f32>() {
+                    if vol > -100.0 {
+                        conn.shared.volume_db.store(vol.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                    }
                     conn.shared.handler.on_volume(vol);
                 }
             } else if let Some(rest) = text.strip_prefix("progress: ") {
@@ -523,6 +526,8 @@ mod tests {
             handler,
             output_sample_rate: None,
             output_max_channels: None,
+            output_latency_ns: 0,
+            volume_db: std::sync::Arc::new(std::sync::atomic::AtomicU32::new((-15.0f32).to_bits())),
             audio_buffer_size: 0x10_0000,
         });
         let pairing = shared.pairing.create_session();
