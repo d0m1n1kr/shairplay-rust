@@ -20,8 +20,8 @@ pub(crate) fn mono_ns() -> u64 {
     BASE.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
 }
 
-/// The clock that the timing peer's Sync/Follow_Up messages are followed with (airplay-ptp,
-/// after nqptp), and the peer: none until SETPEERS names the sender, then the sender.
+/// The clock that the timing peer's Sync/Follow_Up messages are followed with (airplay-ptp),
+/// and the peer: none until SETPEERS names the sender, then the sender.
 struct Followed {
     clock: airplay_ptp::TimingClock,
     peer: Option<std::net::IpAddr>,
