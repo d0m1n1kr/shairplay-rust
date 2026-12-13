@@ -65,7 +65,7 @@ uuid = { version = "1.29.0", features = ["v4"], optional = true }
 rubato = { version = "5", optional = true }
 symphonia = { version = "0.6", optional = true, features = ["aac"] }
 # The sender's clock (PTP, as nqptp follows it), for playing out in step with other speakers
-airplay-ptp = { path = "../airplay-ptp", optional = true }
+airplay-ptp = { git = "https://github.com/d0m1n1kr/airplay-ptp", branch = "main", optional = true }
 
 # Error handling
 thiserror = "2.0.21"

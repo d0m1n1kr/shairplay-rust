@@ -35,6 +35,7 @@ dependencies = [
 [[package]]
 name = "airplay-ptp"
 version = "0.1.0"
+source = "git+https://github.com/d0m1n1kr/airplay-ptp?branch=main#e62dc4d6c7145010a028048d2a56958efdaceebe"
 
 [[package]]
 name = "alsa"
