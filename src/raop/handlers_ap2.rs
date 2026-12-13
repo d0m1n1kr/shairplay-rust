@@ -350,6 +350,19 @@ pub(crate) fn handle_setup(
     request: &HttpRequest,
     response: &mut HttpResponse,
 ) -> Option<Vec<u8>> {
+    // The sender's remote control (DACP), as with AirPlay 1: iOS names it in AirPlay 2 too.
+    if let (Some(dacp_id), Some(active_remote)) = (request.header("DACP-ID"), request.header("Active-Remote")) {
+        tracing::info!(dacp_id, "AP2: sender offers remote control (DACP)");
+        let addr_bytes = crate::raop::rtp::remote_addr_bytes(&conn.remote_socket.ip().to_string());
+        let (dacp_id, active_remote, handler) = (dacp_id.to_owned(), active_remote.to_owned(), conn.shared.handler.clone());
+        // Finding the sender's DACP service takes up to two seconds: not while the sender waits.
+        std::thread::spawn(move || {
+            let remote = std::sync::Arc::new(crate::raop::DacpRemoteControl::new(&dacp_id, &active_remote, &addr_bytes));
+            handler.on_remote_control(remote);
+        });
+    } else {
+        tracing::info!("AP2: no DACP remote control offered");
+    }
     let data = request.data()?;
     let plist_val: plist::Value = plist::from_bytes(data).ok()?;
     let dict = plist_val.as_dictionary()?;
@@ -564,6 +577,13 @@ fn setup_initial(conn: &mut RaopConnection, dict: &plist::Dictionary) -> Option<
             }
 
             let sender = crate::raop::event_channel::EventSender::from_tx(tx);
+            // The sender takes MediaRemote commands on this channel (pause, next, ...), addressed
+            // to the group the session belongs to.
+            if let Some(group) = dict.get("groupUUID").and_then(|v| v.as_string()) {
+                tracing::info!(group, "AP2: remote control over the event channel");
+                let remote = std::sync::Arc::new(crate::raop::event_channel::EventRemoteControl::new(sender.clone(), group));
+                conn.shared.handler.on_remote_control(remote);
+            }
             tokio::spawn(async move {
                 if let Ok((stream, addr)) = event_listener.accept().await {
                     tracing::info!(%addr, "Event channel client connected");

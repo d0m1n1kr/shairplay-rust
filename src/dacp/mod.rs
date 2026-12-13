@@ -59,12 +59,26 @@ fn discover_dacp_port(dacp_id: &str, _remote_ip: std::net::IpAddr) -> Option<u16
     None
 }
 
-/// Browse `_dacp._tcp` via Bonjour and return the port for the given DACP-ID.
-/// Always returns None on macOS — astro-dnssd doesn't expose a synchronous
-/// browse+resolve API. The caller falls back to port 3689.
+/// Browse `_dacp._tcp` via Bonjour (mDNSResponder) for `iTunes_Ctrl_<DACP-ID>` and return its port,
+/// waiting two seconds at most. On iOS the app's Info.plist must list `_dacp._tcp` in NSBonjourServices.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn discover_dacp_port(dacp_id: &str, _remote_ip: std::net::IpAddr) -> Option<u16> {
-    let _ = dacp_id;
+    let wanted = format!("iTunes_Ctrl_{dacp_id}");
+    let browser = match astro_dnssd::ServiceBrowserBuilder::new("_dacp._tcp").browse() {
+        Ok(browser) => browser,
+        Err(error) => {
+            debug!(%error, "DACP browse failed");
+            return None;
+        }
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+        match browser.recv_timeout(left) {
+            Ok(service) if service.name.eq_ignore_ascii_case(&wanted) && service.port != 0 => return Some(service.port),
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
     None
 }
 

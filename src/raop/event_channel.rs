@@ -42,6 +42,113 @@ impl EventSender {
     }
 }
 
+/// Remote control of an AirPlay 2 sender: MediaRemote commands sent as `POST /command` on the
+/// session's event channel, as a HomePod sends its touch controls. The format follows Shairport
+/// Sync (remote/remote.c) and airplay-esp32; Apple doesn't document it.
+pub(crate) struct EventRemoteControl {
+    sender: EventSender,
+    /// The session's group (`groupUUID` of the initial SETUP): where the commands go.
+    destination: Vec<u8>,
+    cseq: std::sync::atomic::AtomicU32,
+}
+
+impl EventRemoteControl {
+    pub(crate) fn new(sender: EventSender, group_uuid: &str) -> Self {
+        Self { sender, destination: group_archive(group_uuid), cseq: std::sync::atomic::AtomicU32::new(1) }
+    }
+
+    fn post(&self, body: &plist::Dictionary) -> Result<(), NetworkError> {
+        let mut plist_bytes = Vec::new();
+        plist::to_writer_binary(&mut plist_bytes, body).map_err(|e| NetworkError::Mdns(format!("plist: {e}")))?;
+        let cseq = self.cseq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut message = format!(
+            "POST /command RTSP/1.0\r\nContent-Length: {}\r\nContent-Type: application/x-apple-binary-plist\r\nCSeq: {cseq}\r\n\r\n",
+            plist_bytes.len()
+        )
+        .into_bytes();
+        message.extend_from_slice(&plist_bytes);
+        self.sender.send(message)
+    }
+}
+
+/// An NSKeyedArchiver of an NSMutableArray holding the group UUID
+/// (kMRMediaRemoteOptionDestinationDeviceUIDs).
+fn group_archive(group_uuid: &str) -> Vec<u8> {
+    use plist::{Dictionary, Uid, Value};
+    let mut top = Dictionary::new();
+    top.insert("root".into(), Value::Uid(Uid::new(1)));
+    let mut array = Dictionary::new();
+    array.insert("NS.objects".into(), Value::Array(vec![Value::Uid(Uid::new(2))]));
+    array.insert("$class".into(), Value::Uid(Uid::new(3)));
+    let mut class = Dictionary::new();
+    class.insert("$classname".into(), Value::String("NSMutableArray".into()));
+    class.insert(
+        "$classes".into(),
+        Value::Array(vec!["NSMutableArray".into(), "NSArray".into(), "NSObject".into()]),
+    );
+    let mut archive = Dictionary::new();
+    archive.insert("$version".into(), Value::Integer(100_000.into()));
+    archive.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+    archive.insert("$top".into(), Value::Dictionary(top));
+    archive.insert(
+        "$objects".into(),
+        Value::Array(vec![
+            Value::String("$null".into()),
+            Value::Dictionary(array),
+            Value::String(group_uuid.into()),
+            Value::Dictionary(class),
+        ]),
+    );
+    let mut bytes = Vec::new();
+    let _ = plist::to_writer_binary(&mut bytes, &Value::Dictionary(archive));
+    bytes
+}
+
+impl crate::raop::RemoteControl for EventRemoteControl {
+    fn send_command(&self, cmd: crate::raop::RemoteCommand) -> Result<(), crate::error::ShairplayError> {
+        use crate::raop::RemoteCommand;
+        use plist::{Dictionary, Value};
+        let mut body = Dictionary::new();
+        body.insert("type".into(), Value::String("sendMediaRemoteCommand".into()));
+        let number = match cmd {
+            RemoteCommand::Play => Some(0),
+            RemoteCommand::Pause => Some(1),
+            RemoteCommand::Stop => Some(3),
+            RemoteCommand::NextTrack => Some(4),
+            RemoteCommand::PreviousTrack => Some(5),
+            RemoteCommand::SetVolume(volume) => {
+                let volume = f64::from(volume.min(100)) / 100.0;
+                body.insert("value".into(), Value::String("dvlc".into()));
+                body.insert("volume".into(), Value::Real(volume));
+                let mut params = Dictionary::new();
+                params.insert("volume".into(), Value::Real(volume));
+                body.insert("params".into(), Value::Dictionary(params));
+                None
+            }
+            RemoteCommand::ToggleShuffle | RemoteCommand::ToggleRepeat => {
+                return Err(crate::error::ShairplayError::Network(NetworkError::Mdns("not supported over AirPlay 2".into())));
+            }
+        };
+        if let Some(number) = number {
+            body.insert("modernMediaRemoteCommand".into(), Value::String(number.to_string()));
+            let mut params = Dictionary::new();
+            params.insert("kMRMediaRemoteOptionDestinationDeviceUIDs".into(), Value::Data(self.destination.clone()));
+            params.insert("kMRMediaRemoteOptionSendOptionsNumber".into(), Value::Integer(0.into()));
+            params.insert("kMRMediaRemoteOptionCommandID".into(), Value::String(uuid::Uuid::new_v4().to_string().to_uppercase()));
+            params.insert("kMRMediaRemoteOptionIsRedirectingCommand".into(), Value::Boolean(true));
+            body.insert("params".into(), Value::Dictionary(params));
+        }
+        tracing::info!(?cmd, "AP2: sending MediaRemote command on the event channel");
+        self.post(&body).map_err(crate::error::ShairplayError::Network)
+    }
+
+    fn available_commands(&self) -> Vec<crate::raop::RemoteCommand> {
+        use crate::raop::RemoteCommand;
+        vec![RemoteCommand::Play, RemoteCommand::Pause, RemoteCommand::NextTrack, RemoteCommand::PreviousTrack,
+             RemoteCommand::Stop, RemoteCommand::SetVolume(0)]
+    }
+}
+
 /// Async event channel that accepts one encrypted TCP connection.
 pub(crate) struct EventChannel;
 
@@ -74,7 +181,9 @@ impl EventChannel {
                                 Ok((plain, consumed)) => {
                                     if consumed > 0 { encrypted_buf.drain(..consumed); }
                                     if !plain.is_empty() {
-                                        debug!(len = plain.len(), "Event channel message received");
+                                        // The sender's answers to our POST /command, or its own requests.
+                                        let first = String::from_utf8_lossy(&plain);
+                                        tracing::info!(len = plain.len(), line = first.lines().next().unwrap_or(""), "Event channel message received");
                                     }
                                 }
                                 Err(e) => { warn!("Event channel decrypt error: {e}"); }
