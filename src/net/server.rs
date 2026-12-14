@@ -234,6 +234,11 @@ pub(crate) trait ConnectionHandler: Send {
 
     /// Called after a response is written. Activates pending encryption.
     fn after_response(&mut self) {}
+
+    /// Notified when the connection is to be closed from outside (another sender took over).
+    fn close_signal(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        None
+    }
 }
 
 /// Async TCP server supporting IPv4 and IPv6. Equivalent to httpd_t.
@@ -486,6 +491,7 @@ async fn process_connection<S>(
     let mut buf = [0u8; 4096];
     let mut request = PendingRequest::default();
     let mut raw_buf = Vec::new(); // accumulates encrypted data
+    let close = handler.close_signal();
 
     loop {
         if !send_completed_responses(&mut stream, handler.as_mut(), &mut request, config).await {
@@ -496,6 +502,14 @@ async fn process_connection<S>(
                 Ok(result) if Instant::now() < deadline => result,
                 _ => {
                     tracing::debug!("Request body deadline exceeded");
+                    break;
+                }
+            }
+        } else if let Some(close) = &close {
+            tokio::select! {
+                r = stream.read(&mut buf) => r,
+                _ = close.notified() => {
+                    tracing::info!(%remote, "Closing: another sender took over");
                     break;
                 }
             }

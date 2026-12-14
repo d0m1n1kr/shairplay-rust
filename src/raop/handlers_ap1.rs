@@ -27,6 +27,11 @@ pub(crate) struct RaopConnection {
     /// Cheap shared handle to server-wide config (identity, keys, handler, settings).
     /// Replaces the ~17 fields that were previously deep-copied into every connection.
     pub(crate) shared: Arc<crate::raop::connection::RaopShared>,
+    /// Closes this connection when notified (a new sender took the speaker over).
+    pub(crate) close: Arc<tokio::sync::Notify>,
+    /// The sender's deviceID from its session SETUP, to tell a new sender from another
+    /// connection of the same one (iOS opens several).
+    pub(crate) sender_id: Option<String>,
     // AirPlay 2 state
     #[cfg(feature = "ap2")]
     pub(crate) srp_server: Option<SrpServer>,

@@ -64,6 +64,9 @@ pub(crate) struct RaopShared {
     /// playout feeding the output (avoids overlapping / post-disconnect audio).
     #[cfg(feature = "ap2")]
     pub(crate) active_audio: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The sender whose audio plays: (deviceID, address, its connection's close signal).
+    #[cfg(feature = "ap2")]
+    pub(crate) active_sender: std::sync::Mutex<Option<(Option<String>, std::net::IpAddr, Arc<tokio::sync::Notify>)>>,
     #[cfg(feature = "hls")]
     pub(crate) hls_handler: Option<Arc<dyn crate::raop::hls::HlsHandler>>,
 }
@@ -81,6 +84,25 @@ impl RaopShared {
         if let Some(prev) = prev {
             prev();
         }
+    }
+
+    /// A sender starts audio. If another sender played before, its connection is closed, as an
+    /// AirPlay speaker does when it is taken over: else it keeps its session, keeps sending its
+    /// clock and peer lists, and the speaker follows two clocks in turn.
+    #[cfg(feature = "ap2")]
+    pub(crate) fn take_over(&self, id: Option<String>, ip: std::net::IpAddr, close: Arc<tokio::sync::Notify>) {
+        let Ok(mut active) = self.active_sender.lock() else { return };
+        if let Some((old_id, old_ip, old_close)) = active.as_ref() {
+            let other = match (old_id, &id) {
+                (Some(a), Some(b)) => a != b,
+                _ => old_ip.to_canonical() != ip.to_canonical(),
+            };
+            if other && !Arc::ptr_eq(old_close, &close) {
+                tracing::info!(old = ?old_id, new = ?id, "a new sender took over: closing the previous one's connection");
+                old_close.notify_one();
+            }
+        }
+        *active = Some((id, ip, close));
     }
 }
 
@@ -105,6 +127,8 @@ fn new_raop_connection(
         remote_addr: socket_ip_bytes(remote),
         remote_socket: remote,
         nonce: digest::generate_nonce(MAX_NONCE_LEN),
+        close: Arc::new(tokio::sync::Notify::new()),
+        sender_id: None,
         #[cfg(feature = "ap2")]
         srp_server: None,
         #[cfg(feature = "ap2")]
@@ -171,6 +195,10 @@ impl Drop for RaopConnectionHandler {
 }
 
 impl ConnectionHandler for RaopConnectionHandler {
+    fn close_signal(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.conn.close.clone())
+    }
+
     #[cfg(feature = "pipewire-auth-setup-compat")]
     fn request_body_policy(
         &self,

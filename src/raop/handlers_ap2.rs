@@ -386,6 +386,9 @@ pub(crate) fn handle_setup(
         "SETUP plist"
     );
 
+    if let Some(id) = dict.get("deviceID").and_then(|v| v.as_string()) {
+        conn.sender_id = Some(id.to_string());
+    }
     let resp_dict = if let Some(streams) = dict.get("streams").and_then(|v| v.as_array()) {
         setup_streams(conn, streams)?
     } else {
@@ -813,6 +816,7 @@ fn setup_stream_buffered(
     let proc = crate::raop::buffered_audio::BufferedAudioProcessor { listener };
     let cmd_tx = proc.start(shk_arr, output_config, handler);
     conn.playout_cmd = Some(cmd_tx.clone());
+    conn.shared.take_over(conn.sender_id.clone(), conn.remote_socket.ip(), conn.close.clone());
     conn.shared.set_active_audio(Box::new(move || {
         let _ = cmd_tx.send(crate::raop::buffered_audio::PlayoutCommand::Stop);
     }));
