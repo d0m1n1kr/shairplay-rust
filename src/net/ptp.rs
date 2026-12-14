@@ -20,73 +20,232 @@ pub(crate) fn mono_ns() -> u64 {
     BASE.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
 }
 
-/// The clock that the timing peer's Sync/Follow_Up messages are followed with (airplay-ptp),
-/// and the peer: none until SETPEERS names the sender, then the sender.
-struct Followed {
+/// How long a clock counts after its last Follow_Up.
+const FRESH_NS: u64 = 5_000_000_000;
+/// A raw offset this far from a clock's estimate is another time base, not the same clock.
+const JUMP_NS: u64 = 1_000_000_000;
+/// An anchor this far from a clock's now (either way) is not on that clock.
+const ANCHOR_FIT_NS: u64 = 60_000_000_000;
+/// How long playout keeps the last offset when no clock of its time base is heard.
+const HOLD_NS: u64 = 30_000_000_000;
+/// How long a source's new time base is estimated before playout is carried over to it.
+const SETTLE_NS: u64 = 2_500_000_000;
+
+/// One PTP source's view of the grandmaster (airplay-ptp), and its last Announce.
+struct Source {
     clock: airplay_ptp::TimingClock,
+    announce: Option<airplay_ptp::Message>,
+    /// When (mono_ns) its current time base began: the estimate settles over the first seconds.
+    since: u64,
+    /// The clock id its Follow_Ups come from: the grandmaster's own when it sends them itself.
+    clock_id: u64,
+}
+
+impl Source {
+    fn new(ip: std::net::IpAddr) -> Self {
+        let mut clock = airplay_ptp::TimingClock::default();
+        clock.follow(Some(&ip.to_string()));
+        Self { clock, announce: None, since: mono_ns(), clock_id: 0 }
+    }
+
+    fn fresh(&self, now: u64) -> Option<airplay_ptp::MasterClock> {
+        self.clock.current().filter(|m| now.saturating_sub(m.local_time) < FRESH_NS)
+    }
+}
+
+/// Every PTP source heard, each followed on its own. An iPhone sends its own time until it has
+/// taken a HomePod's, then the HomePod's, under the same clock id and with Announces that lag:
+/// one estimator fed both mixes them. Playout keeps to the time base its anchor is on: the
+/// sender's (SETPEERS) if the anchor fits it, else any other source's that does, such as the
+/// HomePod's own.
+struct Clocks {
+    /// The sender, named by SETPEERS: preferred.
     peer: Option<std::net::IpAddr>,
+    sources: std::collections::HashMap<std::net::IpAddr, Source>,
+    /// What playout is on.
+    chosen: Option<Chosen>,
+    /// An anchor (time, timeline) no clock heard fitted yet, as when it comes before the
+    /// sender's clock is ready: chosen for as soon as one does.
+    pending: Option<(u64, u64)>,
 }
 
-fn followed() -> &'static std::sync::Mutex<Followed> {
-    static FOLLOWED: std::sync::OnceLock<std::sync::Mutex<Followed>> = std::sync::OnceLock::new();
-    FOLLOWED.get_or_init(|| std::sync::Mutex::new(Followed { clock: airplay_ptp::TimingClock::default(), peer: None }))
+/// The time base playout is on: the anchor's. A source that moves to another grandmaster's time
+/// (an iPhone does, every half minute or so, as the PTP grandmaster changes, and sends no new
+/// anchor) is followed on: the step between its old and new time is kept as `shift`, as
+/// shairport-sync carries its anchor over on a clock change.
+#[derive(Clone, Copy)]
+struct Chosen {
+    source: std::net::IpAddr,
+    /// The anchor's time base minus the source's.
+    shift: u64,
+    /// The offset (on the anchor's time base) last used, and when (mono_ns).
+    offset: u64,
+    at: u64,
 }
 
-/// Follows the clock that `peer` sends; None: none.
+fn clocks() -> &'static std::sync::Mutex<Clocks> {
+    static CLOCKS: std::sync::OnceLock<std::sync::Mutex<Clocks>> = std::sync::OnceLock::new();
+    CLOCKS.get_or_init(|| std::sync::Mutex::new(Clocks { peer: None, sources: std::collections::HashMap::default(), chosen: None, pending: None }))
+}
+
+fn distance(a: u64, b: u64) -> u64 {
+    (a.wrapping_sub(b) as i64).unsigned_abs()
+}
+
+impl Clocks {
+    /// The fresh sources: the grandmasters themselves first, then the sender. A source that
+    /// passes another grandmaster's time on can be far off: an iPhone puts 14 to 660 ms into the
+    /// correction field of what it passes on (measured), which makes its time seem that much
+    /// later, and the estimator takes the seemingly latest samples as the least delayed.
+    fn candidates(&self, now: u64) -> Vec<(std::net::IpAddr, airplay_ptp::MasterClock)> {
+        let mut list: Vec<_> = self.sources.iter()
+            .filter_map(|(ip, s)| Some((*ip, s.fresh(now)?, s.clock_id)))
+            .collect();
+        list.sort_by_key(|(ip, m, clock_id)| (*clock_id != m.grandmaster_id, Some(*ip) != self.peer));
+        list.into_iter().map(|(ip, m, _)| (ip, m)).collect()
+    }
+}
+
+/// Prefers the clock that `peer` sends; None: none.
 pub(crate) fn follow(peer: Option<std::net::IpAddr>) {
     let peer = peer.map(|ip| ip.to_canonical());
-    let mut followed = followed().lock().unwrap();
-    if followed.peer != peer {
+    let mut clocks = clocks().lock().unwrap();
+    if clocks.peer != peer {
         tracing::info!(?peer, "PTP: following the sender's clock");
-        followed.peer = peer;
-        followed.clock.follow(peer.map(|ip| ip.to_string()).as_deref());
+        clocks.peer = peer;
     }
 }
 
-/// grandmaster time = local time (mono_ns) + this, wrapping; None while there is no recent clock.
+/// grandmaster time = local time (mono_ns) + this, wrapping; None while there is no clock.
+/// After an anchor: on the anchor's time base, carried over when the source changes time.
 pub(crate) fn master_offset() -> Option<u64> {
-    let master = followed().lock().unwrap().clock.current()?;
-    (mono_ns().saturating_sub(master.local_time) < 5_000_000_000).then_some(master.offset)
-}
-
-/// For the log: the grandmaster followed, and how far `anchor_ns` (on its clock) lies ahead of now, in ms.
-pub(crate) fn diagnose_anchor(anchor_ns: u64) -> (u64, f64) {
-    match followed().lock().unwrap().clock.current() {
-        Some(master) => (master.grandmaster_id, anchor_ns.wrapping_sub(master.master_time(mono_ns())) as i64 as f64 / 1e6),
-        None => (0, f64::NAN),
+    let now = mono_ns();
+    let mut clocks = clocks().lock().unwrap();
+    if clocks.chosen.is_none()
+        && let Some((anchor_ns, timeline)) = clocks.pending
+        && let Some((grandmaster, ahead_ms)) = clocks.choose(anchor_ns, timeline, now)
+    {
+        tracing::info!(grandmaster = format!("{grandmaster:016x}"), anchor_ahead_of_now_ms = ahead_ms, "PTP: chose the anchor's clock");
+        clocks.pending = None;
+    }
+    let candidates = clocks.candidates(now);
+    let Some(chosen) = clocks.chosen else {
+        return candidates.iter().find(|(ip, _)| Some(*ip) == clocks.peer).map(|(_, m)| m.offset);
+    };
+    let near = |offset: u64| distance(offset, chosen.offset) < JUMP_NS;
+    let own = candidates.iter().find(|(ip, _)| *ip == chosen.source).map(|(_, m)| m.offset);
+    let direct = |ip: &std::net::IpAddr, m: &airplay_ptp::MasterClock| clocks.sources[ip].clock_id == m.grandmaster_id;
+    // A grandmaster heard itself on the anchor's time base beats a source that passes it on.
+    let better = candidates.iter()
+        .find(|(ip, m)| *ip != chosen.source && direct(ip, m) && near(m.offset))
+        .filter(|_| !candidates.iter().any(|(ip, m)| *ip == chosen.source && chosen.shift == 0 && direct(ip, m)));
+    let next = if let Some(&(ip, m)) = better {
+        tracing::info!(from = %chosen.source, to = %ip, grandmaster = format!("{:016x}", m.grandmaster_id),
+                       step_ms = m.offset.wrapping_sub(chosen.offset) as i64 as f64 / 1e6,
+                       "PTP: playout moved to the grandmaster's own clock");
+        Some(Chosen { source: ip, shift: 0, offset: m.offset, at: now })
+    } else { match own {
+        // The source, still on the anchor's time base.
+        Some(o) if near(o.wrapping_add(chosen.shift)) => Some(Chosen { offset: o.wrapping_add(chosen.shift), at: now, ..chosen }),
+        _ => match candidates.iter().find(|(_, m)| near(m.offset)) {
+            // Another source on the anchor's time base itself.
+            Some(&(ip, m)) => {
+                tracing::info!(from = %chosen.source, to = %ip, grandmaster = format!("{:016x}", m.grandmaster_id),
+                               "PTP: the clock playout is on moved to another source");
+                Some(Chosen { source: ip, shift: 0, offset: m.offset, at: now })
+            }
+            // The source moved to another time: carry over once its estimate has settled.
+            None => match own {
+                Some(o) if now.saturating_sub(clocks.sources[&chosen.source].since) >= SETTLE_NS => {
+                    // chosen.offset is from at most SETTLE_NS + FRESH_NS ago: drift is negligible.
+                    let shift = chosen.offset.wrapping_sub(o);
+                    tracing::info!(source = %chosen.source, step_s = shift.wrapping_sub(chosen.shift) as i64 as f64 / 1e9,
+                                   "PTP: the source changed time; playout carried over");
+                    Some(Chosen { shift, offset: chosen.offset, at: now, ..chosen })
+                }
+                _ => None,
+            },
+        },
+    } };
+    match next {
+        Some(c) => {
+            clocks.chosen = Some(c);
+            Some(c.offset)
+        }
+        None if now.saturating_sub(chosen.at) < HOLD_NS => Some(chosen.offset),
+        None => None,
     }
 }
 
-static FIRST_RAW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+/// A play anchor at `anchor_ns` on `timeline` (0: unnamed): picks the clock it is on, which
+/// playout keeps to. For the log: that clock's grandmaster and how far the anchor lies ahead of
+/// its now, in ms.
+pub(crate) fn choose_for_anchor(anchor_ns: u64, timeline: u64) -> (u64, f64) {
+    let now = mono_ns();
+    let mut clocks = clocks().lock().unwrap();
+    clocks.chosen = None;
+    clocks.pending = None;
+    match clocks.choose(anchor_ns, timeline, now) {
+        Some(found) => found,
+        None => {
+            tracing::info!(heard = clocks.candidates(now).len(), "PTP: no clock heard fits the anchor yet; choosing once one does");
+            clocks.pending = Some((anchor_ns, timeline));
+            (0, f64::NAN)
+        }
+    }
+}
+
+impl Clocks {
+    /// Chooses the clock the anchor is on, if one heard fits: its grandmaster and how far the
+    /// anchor lies ahead of its now, in ms.
+    fn choose(&mut self, anchor_ns: u64, timeline: u64, now: u64) -> Option<(u64, f64)> {
+        let mut candidates = self.candidates(now);
+        if timeline != 0 {
+            candidates.sort_by_key(|(_, m)| m.grandmaster_id != timeline);   // stable: sender still first
+        }
+        let (ip, m) = candidates.into_iter().find(|(_, m)| distance(anchor_ns, m.master_time(now)) < ANCHOR_FIT_NS)?;
+        if Some(ip) != self.peer {
+            tracing::info!(source = %ip, "PTP: the anchor is on another source's clock than the sender's");
+        }
+        self.chosen = Some(Chosen { source: ip, shift: 0, offset: m.offset, at: now });
+        Some((m.grandmaster_id, anchor_ns.wrapping_sub(m.master_time(now)) as i64 as f64 / 1e6))
+    }
+}
 
 /// A PTP message that arrived at local time `at`.
 fn feed(from: std::net::SocketAddr, data: &[u8], at: u64) {
     let source = from.ip().to_canonical();
     let Ok(message) = airplay_ptp::parse(data) else { return };
-    let mut followed = followed().lock().unwrap();
-    if let airplay_ptp::message::Kind::Announce { grandmaster_id, .. } = message.kind {
-        tracing::debug!(%source, clock = format!("{:016x}", message.clock_id), grandmaster = format!("{grandmaster_id:016x}"), "PTP Announce");
-    }
-    let before = followed.clock.current().map(|m| m.grandmaster_id);
-    if followed.peer == Some(source)
-        && let Some(master) = followed.clock.receive(&source.to_string(), &message, at)
-    {
-        if before != Some(master.grandmaster_id) {
-            tracing::info!(%source, grandmaster = format!("{:016x}", master.grandmaster_id),
-                           sender_clock = format!("{:016x}", message.clock_id), "PTP: clock ready");
+    let mut clocks = clocks().lock().unwrap();
+    let is_peer = clocks.peer == Some(source);
+    let entry = clocks.sources.entry(source).or_insert_with(|| Source::new(source));
+    match message.kind {
+        airplay_ptp::message::Kind::Announce { grandmaster_id, .. } => {
+            tracing::debug!(%source, clock = format!("{:016x}", message.clock_id), grandmaster = format!("{grandmaster_id:016x}"), "PTP Announce");
+            entry.announce = Some(message.clone());
         }
-        if let airplay_ptp::message::Kind::FollowUp { precise_origin_ns } = message.kind {
-            // For finding out how the first samples behave: raw minus smoothed, and against the first.
+        airplay_ptp::message::Kind::FollowUp { precise_origin_ns } => {
+            entry.clock_id = message.clock_id;
             let raw = precise_origin_ns.wrapping_add(message.correction_ns as u64).wrapping_sub(at);
-            let first = *FIRST_RAW.get_or_init(|| raw);
-            static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n < 80 || n % 40 == 0 {
-                tracing::debug!(n, raw_minus_smoothed_ms = raw.wrapping_sub(master.offset) as i64 as f64 / 1e6,
-                               raw_since_first_ms = raw.wrapping_sub(first) as i64 as f64 / 1e6,
-                               correction_ns = message.correction_ns, "PTP sample");
+            if let Some(m) = entry.clock.current()
+                && distance(raw, m.offset) > JUMP_NS
+            {
+                // Another time base from the same source: start afresh, under its last Announce.
+                tracing::info!(%source, jump_s = raw.wrapping_sub(m.offset) as i64 as f64 / 1e9, "PTP: the source's time jumped");
+                *entry = Source { announce: entry.announce.take(), ..Source::new(source) };
+                if let Some(announce) = &entry.announce {
+                    entry.clock.receive(&source.to_string(), announce, at);
+                }
             }
         }
+        _ => {}
+    }
+    let before = entry.clock.current().map(|m| m.grandmaster_id);
+    if let Some(master) = entry.clock.receive(&source.to_string(), &message, at)
+        && before != Some(master.grandmaster_id)
+    {
+        tracing::info!(%source, sender = is_peer, grandmaster = format!("{:016x}", master.grandmaster_id),
+                       source_clock = format!("{:016x}", message.clock_id), "PTP: clock ready");
     }
 }
 

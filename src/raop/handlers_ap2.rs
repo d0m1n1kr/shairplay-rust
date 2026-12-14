@@ -984,7 +984,7 @@ pub(crate) fn handle_set_rate_anchor_time(
 
     let timeline = dict.get("networkTimeTimelineID").and_then(|v| v.as_unsigned_integer()).unwrap_or(0);
     if rate & 1 != 0 {
-        let (grandmaster, ahead_ms) = crate::net::ptp::diagnose_anchor(anchor_time_ns);
+        let (grandmaster, ahead_ms) = crate::net::ptp::choose_for_anchor(anchor_time_ns, timeline);
         tracing::info!(rtp_time, anchor_time_ns, timeline = format!("{timeline:016x}"), grandmaster = format!("{grandmaster:016x}"),
                        anchor_ahead_of_now_ms = ahead_ms, "AP2 play start");
     } else {
