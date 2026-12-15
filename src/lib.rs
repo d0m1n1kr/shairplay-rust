@@ -72,6 +72,8 @@ pub(crate) mod util;
 
 pub use error::ShairplayError;
 pub use net::mdns::AirPlayServiceInfo;
+#[cfg(feature = "ap2")]
+pub use net::ptp::ptp_ports_bound;
 pub use net::mdns_scope::{MdnsScope, MdnsScopeApplied};
 #[cfg(feature = "diagnostic-headers")]
 pub use net::protocol_diagnostics::HeaderDiagnostics;

@@ -409,55 +409,84 @@ fn ipv6_unavailable(error: &std::io::Error) -> bool {
 /// failure it logs one line and returns, leaving normal operation untouched.
 /// IPv6-unspecified bind (AirPlay timing traffic is IPv6), IPv4 on hosts without IPv6. Set `SHAIRPLAY_NO_PTP`
 /// to skip the bind (for A/B measuring the effect).
+/// How many of the PTP ports (319, 320) this process holds now.
+static PORTS_BOUND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// How many of the PTP ports (319, 320) are bound: below 2, another program holds them and
+/// this speaker can't follow the sender's clock (it plays, but not in step with others).
+pub fn ptp_ports_bound() -> u8 {
+    PORTS_BOUND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) async fn spawn_ptp_sink() {
     if std::env::var("SHAIRPLAY_NO_PTP").is_ok() {
         tracing::info!("PTP sink disabled via SHAIRPLAY_NO_PTP — expect slow AP2 connect");
         return;
     }
+    // A server started again: the last one's sockets went with its runtime.
+    PORTS_BOUND.store(0, std::sync::atomic::Ordering::Relaxed);
     let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut bound = 0u8;
     for port in [319u16, 320u16] {
-        let bind = match tokio::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, port)).await
-        {
-            Err(e) if ipv6_unavailable(&e) => {
-                tracing::debug!(port, error = %e, "IPv6 unavailable for PTP; binding IPv4");
-                tokio::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).await
-            }
-            r => r,
-        };
-        match bind {
-            Ok(sock) => {
-                bound += 1;
-                let seen = seen.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    loop {
-                        match sock.recv_from(&mut buf).await {
-                            Ok((n, from)) => {
-                                let at = mono_ns();
-                                log_ptp_packet(port, from, &buf[..n], &seen);
-                                feed(from, &buf[..n], at);
-                            }
-                            Err(e) => {
-                                tracing::warn!(port, "PTP sink recv error: {e}");
-                                break;
+        let seen = seen.clone();
+        // Another program may hold the port (on a phone: an app sending AirPlay itself); then
+        // try again every 2 s, so that the clock is heard once it lets go.
+        let first = bind_ptp(port).await;
+        if first.is_ok() {
+            PORTS_BOUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        tokio::spawn(async move {
+            let mut sock = first;
+            let mut warned = false;
+            loop {
+                match sock {
+                    Ok(s) => {
+                        if warned {
+                            PORTS_BOUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            tracing::info!(port, "PTP sink: port free again, bound");
+                        }
+                        let mut buf = [0u8; 1024];
+                        loop {
+                            match s.recv_from(&mut buf).await {
+                                Ok((n, from)) => {
+                                    let at = mono_ns();
+                                    log_ptp_packet(port, from, &buf[..n], &seen);
+                                    feed(from, &buf[..n], at);
+                                }
+                                Err(e) => {
+                                    tracing::warn!(port, "PTP sink recv error: {e}");
+                                    break;
+                                }
                             }
                         }
+                        return;
                     }
-                });
+                    Err(e) => {
+                        if !warned {
+                            warned = true;
+                            tracing::warn!(port, error = %e, "PTP sink: cannot bind (held by another program, or ports <1024 need CAP_NET_BIND_SERVICE); trying again every 2 s");
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        sock = bind_ptp(port).await;
+                    }
+                }
             }
-            Err(e) => tracing::warn!(
-                port,
-                error = %e,
-                "PTP sink: cannot bind (ports <1024 may need sudo / setcap CAP_NET_BIND_SERVICE)"
-            ),
-        }
+        });
     }
-    if bound > 0 {
+    if ptp_ports_bound() > 0 {
         tracing::info!(
-            ports = bound,
+            ports = ptp_ports_bound(),
             "PTP sink active on 319/320 — accepting sender clock (keeps AP2 connect fast)"
         );
+    }
+}
+
+async fn bind_ptp(port: u16) -> std::io::Result<tokio::net::UdpSocket> {
+    match tokio::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, port)).await {
+        Err(e) if ipv6_unavailable(&e) => {
+            tracing::debug!(port, error = %e, "IPv6 unavailable for PTP; binding IPv4");
+            tokio::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).await
+        }
+        r => r,
     }
 }
 
