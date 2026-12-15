@@ -71,6 +71,7 @@ pub struct RaopServerBuilder {
     name: String,
     bind: BindConfig,
     mdns_scope: MdnsScope,
+    register_mdns: bool,
     #[cfg(feature = "diagnostic-headers")]
     header_diagnostics: HeaderDiagnostics,
     #[cfg(feature = "ap2")]
@@ -110,6 +111,7 @@ impl RaopServerBuilder {
             name: "Shairplay".to_string(),
             bind: BindConfig::default(),
             mdns_scope: MdnsScope::default(),
+            register_mdns: true,
             #[cfg(feature = "diagnostic-headers")]
             header_diagnostics: HeaderDiagnostics::default(),
             #[cfg(feature = "ap2")]
@@ -189,6 +191,14 @@ impl RaopServerBuilder {
     /// every interface.
     pub fn mdns_scope(mut self, scope: MdnsScope) -> Self {
         self.mdns_scope = scope;
+        self
+    }
+
+    /// Whether the server announces itself over mDNS (default true). Off when the platform's
+    /// own responder does it instead (Android's NsdManager: a second responder on port 5353
+    /// beside the system's is not reliably asked): register [`RaopServer::service_info`] there.
+    pub fn register_mdns(mut self, register: bool) -> Self {
+        self.register_mdns = register;
         self
     }
     /// Set the AirPlay display name. Default: "Shairplay".
@@ -432,6 +442,7 @@ impl RaopServerBuilder {
             httpd,
             mdns: None,
             mdns_scope: self.mdns_scope,
+            register_mdns: self.register_mdns,
             bind: self.bind,
             name: self.name,
             hwaddr,
@@ -452,6 +463,7 @@ pub struct RaopServer {
     httpd: HttpServer,
     mdns: Option<MdnsService>,
     mdns_scope: MdnsScope,
+    register_mdns: bool,
     bind: BindConfig,
     name: String,
     hwaddr: Vec<u8>,
@@ -477,7 +489,7 @@ impl RaopServer {
         // Validated even when mDNS registration is skipped, so a wrong scope never
         // depends on the environment.
         let scope_plan = mdns_scope::plan(&self.mdns_scope)?;
-        let mdns_enabled = std::env::var("CI").is_err();
+        let mdns_enabled = self.register_mdns && std::env::var("CI").is_err();
 
         let _actual_port = self.httpd.start(self.bind.port).await?;
 
