@@ -337,6 +337,19 @@ impl Drop for MdnsService {
 
 // --- Linux/other: pure Rust mdns-sd ---
 
+/// The host name the services point at. Android (and some embedded systems) call every device
+/// "localhost", and other devices in the network do too (a Samsung soundbar): senders would
+/// resolve it to one of them. Then a name of the device id is taken instead.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn host_name(info: &AirPlayServiceInfo) -> String {
+    let system = gethostname::gethostname().to_string_lossy().into_owned();
+    if !system.is_empty() && !system.eq_ignore_ascii_case("localhost") {
+        return format!("{system}.local.");
+    }
+    let id = info.raop_name.split('@').next().unwrap_or("").to_ascii_lowercase();
+    format!("airplay-{id}.local.")
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 /// mDNS service registration for AirPlay (Linux: pure Rust mdns-sd).
 pub(crate) struct MdnsService {
@@ -391,7 +404,7 @@ impl MdnsService {
         let svc = mdns_sd::ServiceInfo::new(
             "_raop._tcp.local.",
             &info.raop_name,
-            &format!("{}.local.", gethostname::gethostname().to_string_lossy()),
+            &host_name(info),
             "",
             info.port,
             txt_map(&info.raop_txt),
@@ -415,7 +428,7 @@ impl MdnsService {
         let svc = mdns_sd::ServiceInfo::new(
             "_airplay._tcp.local.",
             &info.airplay_name,
-            &format!("{}.local.", gethostname::gethostname().to_string_lossy()),
+            &host_name(info),
             "",
             info.port,
             txt_map(&info.airplay_txt),
